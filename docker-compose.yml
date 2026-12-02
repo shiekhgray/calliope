@@ -56,6 +56,13 @@ services:
     volumes:
       - /backup/calliope/music:/music:ro
       - indexer_data:/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
 
 volumes:
   pg_data:
