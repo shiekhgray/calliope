@@ -8,21 +8,9 @@ from sqlalchemy.orm import Session
 from app.auth import get_current_user
 from app.database import get_db
 from app import models
+from app.similarity import load_embedding_matrix, load_track_embeddings
 
 router = APIRouter(prefix="/playlists", tags=["playlists"])
-
-DIM_SLICES = {
-    "timbre":            slice(0, 13),
-    "timbral_variation": slice(13, 26),
-    "harmony":           slice(26, 38),
-    "chord_movement":    slice(38, 50),
-    "tempo":             slice(50, 51),
-    "loudness":          slice(51, 52),
-    "dynamic_range":     slice(52, 53),
-    "brightness":        slice(53, 54),
-    "tonal":             slice(54, 60),
-}
-
 
 # ---------------------------------------------------------------------------
 # Permission helpers
@@ -93,19 +81,14 @@ def _playlist_detail(pl: models.Playlist) -> dict:
 
 
 def _quintessential_art_tracks(
-    pl: models.Playlist, db: Session, norm_params, n: int = 4
+    pl: models.Playlist, db: Session, n: int = 4
 ) -> list:
     entries = pl.entries
     track_ids = [e.track_id for e in entries]
     if not track_ids:
         return []
 
-    vectors = {
-        tv.track_id: np.array(tv.feature_vector, dtype=np.float32)
-        for tv in db.query(models.TrackVector)
-                     .filter(models.TrackVector.track_id.in_(track_ids))
-                     .all()
-    }
+    vectors = load_track_embeddings(db, track_ids)
 
     art_map = {}
     for entry in entries:
@@ -118,16 +101,6 @@ def _quintessential_art_tracks(
     if vectors:
         vids = list(vectors.keys())
         matrix = np.array([vectors[tid] for tid in vids], dtype=np.float32)
-
-        if norm_params:
-            means = np.array(norm_params.means, dtype=np.float32)
-            stds = np.array(norm_params.stds, dtype=np.float32)
-            stds[stds == 0] = 1.0
-            matrix = (matrix - means) / stds
-
-        row_norms = np.linalg.norm(matrix, axis=1, keepdims=True)
-        row_norms[row_norms == 0] = 1.0
-        matrix /= row_norms
 
         centroid = matrix.mean(axis=0)
         c_norm = np.linalg.norm(centroid)
@@ -168,10 +141,10 @@ def _quintessential_art_tracks(
     return selected
 
 
-def _playlist_card(pl: models.Playlist, db: Session, norm_params) -> dict:
+def _playlist_card(pl: models.Playlist, db: Session) -> dict:
     d = _playlist_summary(pl)
     d["track_count"] = len(pl.entries)
-    d["art_tracks"] = _quintessential_art_tracks(pl, db, norm_params)
+    d["art_tracks"] = _quintessential_art_tracks(pl, db)
     d["preview_tracks"] = [e.track.title for e in pl.entries[:3]]
     genre_counter: Counter = Counter()
     for entry in pl.entries:
@@ -248,9 +221,8 @@ def list_playlists(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    norm_params = db.get(models.VectorNormParams, 1)
     all_playlists = db.query(models.Playlist).order_by(models.Playlist.created_at).all()
-    return [_playlist_card(pl, db, norm_params) for pl in all_playlists if can_view(current_user, pl)]
+    return [_playlist_card(pl, db) for pl in all_playlists if can_view(current_user, pl)]
 
 
 @router.get("/{playlist_id}")
@@ -430,70 +402,29 @@ def similar_to_playlist(
 
     # 3. Seed pool is empty → already handled above (ordered_track_ids empty check)
 
-    # 4. Query track_vectors for seed track_ids via ORM (raw SQL returns pgvector as a string)
-    seed_id_set = list(set(seed_pool))
-    tv_rows = db.query(models.TrackVector).filter(
-        models.TrackVector.track_id.in_(seed_id_set)
-    ).all()
-    vec_map = {row.track_id: np.array(row.feature_vector, dtype=np.float32) for row in tv_rows}
-
-    # Build vector list: iterate seed_pool in order, append vector if it exists (duplicates count twice)
+    # 4. Seed embeddings (L2-normalized); duplicates in the seed pool count twice
+    vec_map = load_track_embeddings(db, set(seed_pool))
     seed_vectors = [vec_map[tid] for tid in seed_pool if tid in vec_map]
 
     # 5. Fewer than 2 vectors → return []
     if len(seed_vectors) < 2:
         return []
 
-    # 6. Get norm params
-    norm = db.get(models.VectorNormParams, 1)
-    if norm is None:
-        return []
-
-    means = np.array(norm.means, dtype=np.float32)
-    stds = np.array(norm.stds, dtype=np.float32)
-    stds[stds == 0] = 1.0
-
-    # 7. Normalize each seed vector
-    normalized = [(v - means) / stds for v in seed_vectors]
-
-    # 8. Apply per-user weights
-    weights = np.ones(60, dtype=np.float32)
-    for group, sl in DIM_SLICES.items():
-        col = f"sim_weight_{group}"
-        w = float(getattr(current_user, col, 5))
-        weights[sl] *= w / 5.0
-    weighted = [v * weights for v in normalized]
-
-    # 9. Compute centroid
-    stack = np.stack(weighted, axis=0)
-    centroid = np.mean(stack, axis=0)
-
-    # 10. L2-normalize the centroid
+    # 6. L2-normalized centroid of the seeds
+    centroid = np.mean(np.stack(seed_vectors, axis=0), axis=0)
     centroid_norm = np.linalg.norm(centroid)
     if centroid_norm == 0:
         centroid_norm = 1.0
     centroid /= centroid_norm
 
-    # 11. Set of all track_ids in the playlist (for deduplication)
-    playlist_track_set = set(ordered_track_ids)
-
-    # 12. Fetch all indexed tracks and compute cosine similarity to centroid
-    all_tv = db.query(models.TrackVector).all()
-    if len(all_tv) < 2:
+    # 7. Cosine similarity of every embedded track to the centroid
+    ids, matrix = load_embedding_matrix(db)
+    if ids is None:
         return []
-
-    ids = np.array([v.track_id for v in all_tv])
-    matrix = np.array([v.feature_vector for v in all_tv], dtype=np.float32)
-
-    matrix = (matrix - means) / stds
-    matrix *= weights
-    row_norms = np.linalg.norm(matrix, axis=1, keepdims=True)
-    row_norms[row_norms == 0] = 1.0
-    matrix /= row_norms
-
     sims = matrix @ centroid
 
     # Exclude tracks already in the playlist
+    playlist_track_set = set(ordered_track_ids)
     for i, tid in enumerate(ids):
         if tid in playlist_track_set:
             sims[i] = -2.0

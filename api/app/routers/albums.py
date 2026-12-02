@@ -17,6 +17,7 @@ from app.config import settings
 from app.database import get_db
 from app import models
 from app.auth import get_current_user
+from app.similarity import load_embedding_matrix
 
 logger = logging.getLogger(__name__)
 
@@ -245,19 +246,6 @@ def fetch_album_genres_lastfm(album_id: int, db: Session = Depends(get_db)):
     return suggestions
 
 
-DIM_SLICES = {
-    "timbre":            slice(0, 13),
-    "timbral_variation": slice(13, 26),
-    "harmony":           slice(26, 38),
-    "chord_movement":    slice(38, 50),
-    "tempo":             slice(50, 51),
-    "loudness":          slice(51, 52),
-    "dynamic_range":     slice(52, 53),
-    "brightness":        slice(53, 54),
-    "tonal":             slice(54, 60),
-}
-
-
 @router.get("/{album_id}/genres/suggest")
 def suggest_album_genres(
     album_id: int,
@@ -268,55 +256,26 @@ def suggest_album_genres(
     """Suggest genres via similarity k-NN tally."""
     album = _get_album_or_404(album_id, db)
 
-    # Find first indexed track in album (lowest track_number with a vector)
-    seed_row = db.execute(text("""
-        SELECT tv.track_id, tv.feature_vector
-        FROM track_vectors tv
-        JOIN tracks t ON t.id = tv.track_id
-        WHERE t.album_id = :album_id
-        ORDER BY t.track_number ASC NULLS LAST, t.id ASC
-        LIMIT 1
-    """), {"album_id": album_id}).fetchone()
-
-    if not seed_row:
-        raise HTTPException(status_code=404, detail="No indexed tracks in this album")
-
-    norm = db.get(models.VectorNormParams, 1)
-    if not norm:
-        raise HTTPException(status_code=404, detail="Norm params not available")
-
-    # Fetch all vectors with album_id
-    all_rows = db.execute(text("""
-        SELECT tv.track_id, tv.feature_vector, t.album_id
-        FROM track_vectors tv
-        JOIN tracks t ON t.id = tv.track_id
-    """)).fetchall()
-
-    if len(all_rows) < 2:
+    ids, matrix = load_embedding_matrix(db)
+    if ids is None:
         return []
 
-    track_ids = np.array([r.track_id for r in all_rows])
-    album_ids = np.array([r.album_id for r in all_rows])
-    matrix = np.array([r.feature_vector for r in all_rows], dtype=np.float32)
+    # Seed = first embedded track in the album (lowest track_number)
+    album_rows = db.execute(text("""
+        SELECT id FROM tracks WHERE album_id = :album_id
+        ORDER BY track_number ASC NULLS LAST, id ASC
+    """), {"album_id": album_id}).fetchall()
+    id_to_idx = {int(t): i for i, t in enumerate(ids)}
+    seed_idx = next((id_to_idx[r.id] for r in album_rows if r.id in id_to_idx), None)
+    if seed_idx is None:
+        raise HTTPException(status_code=404, detail="No indexed tracks in this album")
 
-    means = np.array(norm.means, dtype=np.float32)
-    stds = np.array(norm.stds, dtype=np.float32)
-    stds[stds == 0] = 1.0
-    matrix = (matrix - means) / stds
+    album_of = dict(db.execute(text("SELECT id, album_id FROM tracks")).fetchall())
+    track_ids = ids
+    album_ids = np.array([album_of.get(int(t)) for t in ids])
 
-    row_norms = np.linalg.norm(matrix, axis=1, keepdims=True)
-    row_norms[row_norms == 0] = 1.0
-    matrix /= row_norms
-
-    # Build query vector
-    seed_vec = np.array(seed_row.feature_vector, dtype=np.float32)
-    seed_vec = (seed_vec - means) / stds
-    seed_norm = np.linalg.norm(seed_vec)
-    if seed_norm > 0:
-        seed_vec /= seed_norm
-
-    # Cosine similarities
-    sims = matrix @ seed_vec
+    # Cosine similarities (rows are L2-normalized)
+    sims = matrix @ matrix[seed_idx]
 
     # Sort by similarity descending
     order = np.argsort(sims)[::-1]

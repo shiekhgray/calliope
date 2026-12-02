@@ -1,92 +1,45 @@
 ---
 allowed-tools: Bash, Read, Glob, Grep, Edit, Write
-description: Expert agent for the Calliope similarity engine and indexer container — MFCC/chroma feature extraction, pgvector storage, incremental indexing, radio mode, and the /tracks/{id}/similar API.
+description: Expert agent for the Calliope similarity engine and indexer container — PANNs CNN14 audio embeddings (GPU), pgvector storage, incremental indexing, the Music Map, radio, and the similarity API.
 ---
 
 ## Your Role
 
-You are the Calliope similarity engine expert. You understand the signal processing
-pipeline, the pgvector storage design, incremental indexing, and how the engine
-integrates with the scanner and frontend radio mode. When investigating or changing
-this subsystem, read the relevant files first, then make targeted changes.
+You are the Calliope similarity engine expert. You understand the PANNs embedding
+pipeline, pgvector storage, incremental indexing, the Music Map atlas, and how the
+engine feeds the similarity/radio/playlist/genre-suggest endpoints. Read the relevant
+files first, then make targeted changes.
 
 ## Read before starting
 
-Read these files to understand current state before making any changes:
-
-- `indexer/app/index.py` — feature extraction and indexing loop
-- `indexer/app/main.py` — HTTP server endpoints
-- `indexer/app/models.py` — DB models for indexer
-- `indexer/app/config.py` — indexer config
-- `indexer/Dockerfile` — indexer container setup
-- `api/app/routers/tracks.py` — similarity query endpoint
+- `indexer/CLAUDE.md` — authoritative subsystem notes (GPU setup, timings, gotchas)
+- `indexer/app/embeddings.py` — PANNs CNN14 inference (CUDA w/ CPU fallback, threaded decode)
+- `indexer/app/index.py` — `run_indexing()`: embeddings → map
+- `indexer/app/mapping.py` — PCA→UMAP atlas + k-means clusters
+- `indexer/app/main.py` — HTTP server (`POST /index`, `GET /status`, `POST /map/rebuild`)
+- `api/app/similarity.py` — shared similarity math (`load_embedding_matrix`, `load_track_embeddings`, `enrich_tracks`)
+- `api/app/routers/tracks.py`, `radio.py`, `playlists.py`, `albums.py` — consumers
 - `api/app/routers/scanner.py` — two-phase scan + index trigger
-- `web/src/player/PlayerContext.jsx` — radio mode client
-- `prd/vector-expansion.md` — planned 60-dim expansion
-- `prd/similarity-weights.md` — planned per-user weight sliders
+- `prd/vector-tuning.md` — why PANNs replaced the DSP vector
 
 ## Architecture
 
-### Indexer container (port 8001)
-
-Plain Python stdlib HTTP server. Two endpoints:
-- `POST /index` — 202 Accepted, 409 if already running
-- `GET /status` — `{running, indexed, to_index}`
-
-`run_indexing()` in `index.py`:
-1. LEFT JOIN tracks + track_vectors to find stale/missing entries
-2. Skip where stored `file_mtime` matches disk mtime
-3. Extract 38-dim feature vector per file (first 60s, 22050 Hz mono)
-4. Upsert `TrackVector` row; commit per track
-5. After batch: recompute `VectorNormParams` (z-score means + stds from all rows)
-
-### Feature vector: 38 dimensions
-
-| Dims | Feature |
-|---|---|
-| 0–12 | MFCC mean |
-| 13–25 | MFCC variance |
-| 26–37 | Chroma mean |
-
-**Planned expansion to 60 dims** — see `prd/vector-expansion.md`. Breaking migration required (truncate, alter column, full re-index).
-
-### Storage
-
-```
-track_vectors      track_id (PK FK→tracks), feature_vector vector(38), file_mtime bigint
-vector_norm_params id (always 1), means float[38], stds float[38], updated_at
-```
-
-Vectors stored **raw**. Normalization applied at query time only.
-
-### Similarity query (`GET /tracks/{id}/similar`)
-
-1. Fetch `VectorNormParams` (means, stds)
-2. Fetch all `TrackVector` rows
-3. Z-score normalize: `(v - means) / stds`
-4. L2-normalize each vector
-5. Dot-product against query track's normalized vector
-6. Sort descending, return top-N enriched track objects
-7. 404 if query track not indexed yet
-
-Brute-force numpy, not pgvector ANN — fast enough at ~3k tracks. HNSW index exists for future use.
-
-### Radio mode (`PlayerContext.jsx`)
-
-`_extendWithRadio()` fires when queue empties or `skipNext()` at end of queue.
-Fetches `GET /tracks/{currentTrack.id}/similar?limit=25`, filters out `sessionPlayed` tracks and tracks from the seed album, picks the next one.
+- **One similarity space:** `track_vectors_embed` (2048-dim PANNs CNN14 embedding).
+  L2-normalize → cosine = dot product. No z-score, no per-user weights. Brute-force
+  numpy in the API (~1s per full-matrix load at ~5k tracks).
+- **Indexer** (own container, host V100 via nvidia runtime): `run_indexing()` embeds
+  new/changed tracks (by `file_mtime`) at ~0.2s/track, then places new tracks on the
+  Music Map (`track_map_coords`) through the frozen pickled PCA+UMAP.
+- **Retired (2026-12-02):** the 60-dim DSP vector (MFCC/chroma/tempo/tonnetz),
+  `track_vectors`, `track_vectors_ki`, `vector_norm_params`, `DIM_SLICES`, `?space=`.
+  Tables still exist in the DB, unused. `sim_weight_*` columns + `PUT
+  /auth/similarity-weights` are inert, kept only for the Android Sound Matching sheet.
 
 ## Critical Gotchas
 
-- `librosa` is imported inside `index.py` only — never at API startup. Heavy dependency.
-- MFCC coefficient 0 tracks overall loudness. Without normalization it dominates cosine similarity — normalization is non-negotiable.
-- Loading at fixed `sr=22050` avoids WAV sample-rate issues. Do not use `sr=None`.
-- `np.atleast_1d(tempo)[0]` needed when adding tempo — librosa 0.10.x returns scalar or 1-element array.
-- Scanner router calls indexer via `urllib` after scan.py finishes — two-phase design. If indexer is unreachable, scanner logs error but does not fail the scan.
-
-## Integration Points
-
-- **API scanner router** (`scanner.py`): phase 1 = scan.py subprocess; phase 2 = POST to indexer; polls GET /status until done
-- **API tracks router** (`tracks.py`): `GET /tracks/{id}/similar` — runs numpy query against shared DB
-- **Frontend** (`PlayerContext.jsx`): calls similar endpoint for radio mode; `NowPlayingPage` calls it for the Similar section (limit=5)
-- **Web UI trigger**: "Rescan Library" in user menu → both phases run sequentially
+- Query pgvector columns via the ORM, not raw `text()` — raw SQL returns the vector as a string.
+- `indexer/app/models.py` `Vector(N)` must match the DB column dim or every insert fails client-side.
+- torch is pinned to `2.6.0+cu124` (driver 550 ≤ CUDA 12.4; newer CUDA builds drop Volta sm_70).
+- Keep librosa/torch imports lazy (inside functions) so the indexer HTTP server starts fast.
+- Radio ripple/anchored modes were tuned for DSP cosine spread; embed cosines are compressed (~0.88–0.99) — needs retuning.
+- Scanner router calls the indexer via `urllib` after scan.py — if unreachable it logs and doesn't fail the scan.

@@ -10,11 +10,11 @@ docker compose exec api alembic upgrade head
 
 | File | Endpoints |
 |---|---|
-| `auth.py` | POST /auth/login (OAuth2 form), /auth/refresh, GET /auth/me (incl. radio_mode/radio_variety), POST /auth/change-password, PUT /auth/similarity-weights (partial, 0–10 per field), PUT /auth/radio-settings (partial; radio_mode enum + radio_variety 0–10) |
+| `auth.py` | POST /auth/login (OAuth2 form), /auth/refresh, GET /auth/me (incl. radio_mode/radio_variety), POST /auth/change-password, PUT /auth/similarity-weights (INERT — kept for the Android Sound Matching sheet), PUT /auth/radio-settings (partial; radio_mode enum + radio_variety 0–10) |
 | `artists.py` | GET /artists (excludes VA), /artists/{id}/albums (album_type='album' only), /artists/{id}/singles (album_type IN ('single','ep'), includes first_track), /artists/{id}/top-tracks?limit=N (default 25, uses album_artists join), /artists/{id}/compilations, /artists/{id}/genres/fetch (Last.fm artist.getTopTags) |
 | `albums.py` | GET /albums/{id} (includes album_type), /albums/{id}/art, PUT /albums/{id}/art (multipart, writes Folder.jpg), PATCH /albums/{id}/type (owner-only, validates album/ep/single); GET /albums/{id}/genres, GET /albums/{id}/genres/fetch (Last.fm), GET /albums/{id}/genres/suggest (similarity k-NN), POST /albums/{id}/genres (auth, both users), DELETE /albums/{id}/genres/{genre_id} (auth, both users) |
-| `tracks.py` | GET /tracks?sort=play_count&limit=N (auth, default 50), GET /tracks/{id}/stream (byte-range, 512KB chunks), POST /tracks/{id}/played, GET /tracks/{id}/similar (per-user weighting via shared app/similarity.py) |
-| `radio.py` | POST /radio/next (auth) — mode-agnostic continuation: classic/anchor/ripple/anchored_ripple + top-K Variety sampling. Stateless: client passes mode/anchor_id/last_id/played_ids/radius/source_album_id/variety, gets back one enriched track + updated radius (204 when no candidate). All geometry in the user's weighted z-scored space via app/similarity.py. |
+| `tracks.py` | GET /tracks?sort=play_count&limit=N (auth, default 50), GET /tracks/{id}/stream (byte-range, 512KB chunks), POST /tracks/{id}/played, GET /tracks/{id}/similar (PANNs embedding via shared app/similarity.py) |
+| `radio.py` | POST /radio/next (auth) — mode-agnostic continuation: classic/anchor/ripple/anchored_ripple + top-K Variety sampling. Stateless: client passes mode/anchor_id/last_id/played_ids/radius/source_album_id/variety, gets back one enriched track + updated radius (204 when no candidate). All geometry in the L2-normalized PANNs embedding space via app/similarity.py. |
 | `genres.py` | GET /genres (accepts `?q=` for autocomplete filter, limit 20 when q set) |
 | `search.py` | GET /search?q= (unaccent), GET/POST /search/history (auth; upsert + prune to 10) |
 | `playlists.py` | Full CRUD + add/remove/reorder tracks + similar; all endpoints require auth; GET /playlists and GET /playlists/{id} gate by can_view; track mutations gate by can_edit; DELETE is owner-only; GET /playlists returns enriched card data: art_tracks (0–4, centroid-based 2-pass selection), preview_tracks (first 3 titles), top_genres (top 4 by frequency), track_count |
@@ -78,39 +78,33 @@ Alembic note: `sqlalchemy.url` in `alembic.ini` is intentionally blank — overr
 
 ## Similarity Query
 
-`GET /tracks/{id}/similar` is brute-force numpy (not pgvector ANN): fetches all vectors, z-score normalizes, applies per-user `sim_weight_*` scaling via `DIM_SLICES` (weights/5.0 multiplier), L2-normalizes, dot-product. Fast enough at ~3k tracks. HNSW index exists for future use.
+**One space: the PANNs CNN14 embedding** (`track_vectors_embed`, 2048-dim). The old
+60-dim DSP space (`track_vectors`, `track_vectors_ki`, `vector_norm_params`,
+`DIM_SLICES`, `?space=standard|ki`, `scripts/build_ki_vectors.py`) was retired
+2026-12-02 after PANNs won the owner A/B (prd/vector-tuning.md).
 
-**Shared helper:** `app/similarity.py` owns the canonical `DIM_SLICES` + the
-z-score→weights→L2 pipeline (`load_weighted_matrix`) and track enrichment
-(`enrich_tracks`). Both `/tracks/{id}/similar` and `/radio/next` import from it.
+`app/similarity.py` is the single source of similarity math:
+- `load_embedding_matrix(db)` → `(ids, matrix)` for all embedded tracks, L2-normalized
+  (cosine = dot product). **No z-score, no per-user weights.** Brute-force numpy, ~1s
+  per call at ~5k tracks (mostly pgvector deserialization of 5k × 2048 floats).
+- `load_track_embeddings(db, ids)` → `{track_id: normalized vec}` for a subset.
+- `enrich_tracks(db, ids)` → joined album/artist fields `playTrack()` needs.
 
-**Similarity spaces (`space` param):** three spaces, selected per request.
-- **`embed` (DEFAULT)** — pretrained PANNs CNN14 audio embedding (`track_vectors_embed`,
-  2048-dim). `load_embedding_matrix()` — plain L2-normalized cosine, **no z-score, no
-  per-user weights** (a learned embedding has no weight-groups). Won the Vector Tuning
-  owner A/B decisively (captures genre/instrumentation/vocals; see prd/vector-tuning.md).
-  Default for both `GET /tracks/{id}/similar` and `/radio/next`.
-- **`standard`** / **`ki`** — the 60-dim DSP spaces via `load_weighted_matrix(..., space=)`
-  / `SPACES` map (`track_vectors` norm id=1 / `track_vectors_ki` norm id=2). Now
-  **dev-only**, reachable via `?space=standard|ki`. The 9 `sim_weight_*` sliders (which
-  only affect these) were retired from the web user menu; the columns + `PUT
-  /auth/similarity-weights` remain (still used by the DSP-based Music Map tuning panel).
+Users: `/tracks/{id}/similar`, `/radio/next`, `/albums/{id}/genres/suggest` (k-NN genre
+tally from the album's first embedded track), `/playlists/{id}/similar` (centroid of the
+last ≤10 tracks), and the playlist-card `art_tracks` (centroid-nearest covers).
 
-Embeddings are produced by the indexer (`app/embeddings.py`, PANNs), populated
-incrementally at the end of each index run; full manual rebuild:
-`docker compose exec indexer python -m app.embeddings`. The KI table is a regenerable
-numpy derivative of `track_vectors` (chroma rotated to the Krumhansl-Schmuckler tonic):
-`docker compose exec api python scripts/build_ki_vectors.py`.
+**Inert leftovers:** the 9 `sim_weight_*` columns, their fields in `/auth/me`, and
+`PUT /auth/similarity-weights` no longer affect anything. They're kept only because the
+current Android build's Sound Matching sheet reads/writes them — remove together with
+that sheet (needs an APK rebuild) plus a migration dropping the old tables/columns.
 
 **Radio note:** `/radio/next` geometry (cohesion caps, soft-radius step 0.5) was tuned
 for the DSP cosine spread; embed cosines sit in a compressed ~0.88–0.99 band, so the
-ripple/anchored modes need retuning for embed — classic/nearest works fine. Follow-up.
-`albums.py` (genre suggest, no weights) and `map.py` (float64 + KMeans + `w=`
-override) still carry their own specialized copies — keep all in sync if dims change.
+ripple/anchored modes need retuning — classic/nearest works fine. Follow-up.
 
-`DIM_SLICES` maps 9 named groups to slice objects covering all 60 dimensions:
-- `timbre` (0–12), `timbral_variation` (13–25), `harmony` (26–37), `chord_movement` (38–49)
-- `tempo` (50), `loudness` (51), `dynamic_range` (52), `brightness` (53), `tonal` (54–59)
+Embeddings are produced by the indexer (`app/embeddings.py`), incrementally at the end of
+each index run; full manual rebuild: `docker compose exec indexer python -m app.embeddings`.
 
 ## Genre Tagging
 
@@ -118,9 +112,9 @@ override) still carry their own specialized copies — keep all in sync if dims 
 
 Genre writes (`POST /albums/{id}/genres`) normalize to lowercase before upsert. Both authenticated users (not owner-only) can tag — deliberate, see PRD.
 
-`GET /albums/{id}/genres/suggest` reuses the same z-score + L2-normalize pipeline as `/tracks/{id}/similar` but lives in `albums.py`, not `tracks.py`. It has its own copy of `DIM_SLICES` (same values).
+`GET /albums/{id}/genres/suggest` uses the shared embedding matrix from `app/similarity.py`.
 
-The Music Map endpoints in `map.py` no longer use `DIM_SLICES` — post-embedding-rebase they L2-normalize the PANNs `track_vectors_embed` (no z-score, no weights). Cluster colors come from the stored `cluster_id` computed offline by the indexer (`mapping.py` k-means on the PCA-reduced embedding). The canonical `DIM_SLICES` lives in `app/similarity.py` (used by tracks + radio); `albums` and `playlists` still keep their own specialized copies — keep them in sync if dims ever change.
+The Music Map endpoints in `map.py` L2-normalize the PANNs `track_vectors_embed` (no z-score, no weights). Cluster colors come from the stored `cluster_id` computed offline by the indexer (`mapping.py` k-means on the PCA-reduced embedding).
 
 ## Search
 

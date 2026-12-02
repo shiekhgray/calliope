@@ -1,11 +1,10 @@
 """Radio continuation — POST /radio/next.
 
-One mode-agnostic endpoint that keeps all vector math + per-user Sound Matching
-weights server-side. The client owns the ephemeral session state (anchor, last,
+One mode-agnostic endpoint that keeps all vector math server-side. The client owns the ephemeral session state (anchor, last,
 played set, radius) and passes it in on every call; the server returns one
 enriched next track plus the updated radius to echo back.
 
-All geometry happens in the user's weighted, z-scored, L2-normalized space
+All geometry happens in the L2-normalized PANNs embedding space
 (see app.similarity). "Distance" is cosine distance = 1 - cosine_similarity.
 
 Modes:
@@ -27,7 +26,7 @@ from sqlalchemy.orm import Session
 from app import models
 from app.auth import get_current_user
 from app.database import get_db
-from app.similarity import enrich_tracks, load_embedding_matrix, load_weighted_matrix
+from app.similarity import enrich_tracks, load_embedding_matrix
 
 router = APIRouter(prefix="/radio", tags=["radio"])
 
@@ -77,12 +76,7 @@ def radio_next(
     radius = body.get("radius")
     source_album_id = body.get("source_album_id")
     variety = max(0, min(10, int(body.get("variety") or 0)))
-    space = body.get("space", "embed")
-
-    if space == "embed":
-        ids, matrix = load_embedding_matrix(db)
-    else:
-        ids, matrix = load_weighted_matrix(db, current_user, space=space)
+    ids, matrix = load_embedding_matrix(db)
     if ids is None:
         return Response(status_code=204)
 
