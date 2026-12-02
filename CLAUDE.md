@@ -61,9 +61,9 @@ calliope/
 - **Moving a directory orphans tracks**: scanner matches by `file_path`. After any `mv`:
   ```sql
   DELETE FROM track_genres WHERE track_id IN (SELECT id FROM tracks WHERE file_path LIKE 'OldPath/%');
-  DELETE FROM track_vectors WHERE track_id IN (SELECT id FROM tracks WHERE file_path LIKE 'OldPath/%');
   DELETE FROM tracks WHERE file_path LIKE 'OldPath/%';
   ```
+  (`track_vectors_embed` / `track_map_coords` cascade on track delete; `track_genres` and `playlist_tracks` do not.)
 - **Moving a directory breaks album art**: `cover_art_path` is baked into the `albums` row. Fix:
   ```sql
   UPDATE albums SET cover_art_path = 'NewPath/Folder.jpg' WHERE id = ...;
@@ -73,10 +73,9 @@ calliope/
 ## Database Schema
 
 ```
-users              id, username, password_hash, sim_weight_timbre, sim_weight_timbral_variation,
-                   sim_weight_harmony, sim_weight_chord_movement, sim_weight_tempo,
-                   sim_weight_loudness, sim_weight_dynamic_range, sim_weight_brightness,
-                   sim_weight_tonal  (9 × INTEGER NOT NULL DEFAULT 5, migration 0011)
+users              id, username, password_hash, radio_mode, radio_variety,
+                   sim_weight_* (9 × INTEGER, migration 0011 — INERT since the DSP space was
+                   retired; kept only so the current Android Sound Matching sheet doesn't error)
 artists            id, name
 albums             id, artist_id, title, year, cover_art_path,
                    album_type VARCHAR(8) NOT NULL DEFAULT 'album'  (migration 0009; values: album/ep/single)
@@ -96,16 +95,12 @@ discoveries        id, artist_id, itunes_collection_id (unique bigint), album_ti
                    artwork_url, dismissed, first_seen_at
 search_history     id, user_id, entity_type ('artist'|'album'|'track'), entity_id, visited_at;
                    UNIQUE(user_id, entity_type, entity_id)
-track_vectors      track_id (FK unique), feature_vector vector(60), file_mtime bigint
-                   (expanded 38→60 dims in migration 0010; HNSW index on feature_vector)
-track_vectors_ki   track_id (FK unique), feature_vector vector(60), file_mtime bigint
-                   (migration 0015; key-invariant chroma A/B space — derived from
-                   track_vectors by scripts/build_ki_vectors.py; norm stats = vector_norm_params id=2)
 track_vectors_embed track_id (FK unique), embedding vector(2048), file_mtime bigint
-                   (migration 0016; pretrained PANNs CNN14 audio embedding — the DEFAULT
-                   similarity space; L2-cosine, no weights; written by indexer app/embeddings.py.
-                   standard/ki DSP spaces are dev-only via ?space=)
-vector_norm_params id (always 1), means float[60], stds float[60], updated_at
+                   (migration 0016; pretrained PANNs CNN14 audio embedding — the ONLY
+                   similarity space; L2-cosine, no weights; written by indexer app/embeddings.py)
+track_vectors, track_vectors_ki, vector_norm_params
+                   RETIRED 2026-12-02 — the old 60-dim DSP space. No code reads or writes
+                   them; tables still exist pending a drop migration.
 track_map_coords   track_id (FK→tracks, cascade), x REAL, y REAL, cluster_id int, updated_at
                    (migration 0013; Music Map 2-D atlas — positions from indexer UMAP step)
 ```
@@ -159,7 +154,7 @@ description, and pass to `Agent(subagent_type="general-purpose")`.
 |---|---|
 | `.claude/commands/api.md` | FastAPI backend, routers, models, migrations, scanner |
 | `.claude/commands/web.md` | React frontend, player, auth, CSS |
-| `.claude/commands/similarity.md` | MFCC/chroma pipeline, pgvector, radio mode |
+| `.claude/commands/similarity.md` | PANNs embedding pipeline (GPU), Music Map, similarity/radio API |
 | `.claude/commands/android.md` | Kotlin/Compose/ExoPlayer/Android Auto |
 
 Utility skills (still invoked inline via `Skill()`):

@@ -61,6 +61,8 @@ def build_embeddings(db: Session, update_status=None):
             if r.stored_mtime is None or r.stored_mtime != mtime:
                 todo.append((r.id, fp, mtime))
 
+    if update_status:
+        update_status(to_index=len(todo), indexed=0)
     if not todo:
         print("Embeddings: up to date.", flush=True)
         return

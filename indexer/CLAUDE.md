@@ -18,11 +18,12 @@ The API scanner router (`api/app/routers/scanner.py`) calls this after scan.py c
 
 A pretrained **PANNs CNN14** audio embedding (2048-dim) per track → `track_vectors_embed`.
 It captures genre/instrumentation/vocal character holistically and **decisively beat the
-hand-crafted 60-dim DSP vector** in the owner A/B (see `prd/vector-tuning.md`); the API
-now defaults `space=embed` for `/tracks/{id}/similar` and `/radio/next`.
+hand-crafted 60-dim DSP vector** in the owner A/B (see `prd/vector-tuning.md`) and is now
+the **only** similarity space — the DSP vector (MFCC/chroma/tempo/tonnetz → `track_vectors`
++ `vector_norm_params`) was retired 2026-12-02; its tables remain in the DB, unused.
 
-- `build_embeddings(db, update_status)` is called at the end of `run_indexing()`
-  (defensive try/except — a PANNs failure must not break core DSP indexing). Incremental:
+- `build_embeddings(db, update_status)` is the first step of `run_indexing()` (defensive
+  try/except so a failure still lets the map step run). It sets `to_index`/`indexed`. Incremental:
   embeds only tracks whose `track_vectors_embed` row is missing or has a stale `file_mtime`.
 - **GPU (host V100, "Tesla PG500-216")**: ~0.2s/track pipelined (CNN14 forward ~0.1–0.2s,
   decode overlapped on `EMBED_DECODE_WORKERS`=6 threads). Full library ~17 min. Falls back
@@ -39,43 +40,11 @@ now defaults `space=embed` for `/tracks/{id}/similar` and `/radio/next`.
 - Similarity for this space is plain L2-normalized cosine — **no z-score, no weights**
   (done in the API's `load_embedding_matrix`, not here).
 
-## Feature Vector: 60 Dimensions (DSP space — now dev-only fallback)
+## Indexing pipeline (`index.py`)
 
-| Dims | Feature | Librosa call |
-|---|---|---|
-| 0–12 | MFCC mean | `mfcc.mean(axis=1)` |
-| 13–25 | MFCC variance | `mfcc.var(axis=1)` |
-| 26–37 | Chroma mean | `chroma_stft.mean(axis=1)` |
-| 38–49 | Chroma variance | `chroma_stft.var(axis=1)` |
-| 50 | Tempo | `librosa.beat.beat_track()` → `np.atleast_1d(tempo)[0]` |
-| 51 | RMS mean | `rms.mean()` |
-| 52 | RMS variance | `rms.var()` |
-| 53 | Spectral centroid mean | `spectral_centroid.mean()` |
-| 54–59 | Tonnetz mean | `librosa.feature.tonnetz(y=librosa.effects.harmonic(y))` |
-
-Analysis window: first 60s of each file at 22050 Hz mono. `librosa.effects.harmonic(y)` applied before tonnetz to improve accuracy on percussive tracks.
-
-Expanded from 38→60 dims via migration 0010 (breaking: track_vectors truncated, full re-index required).
-
-## Database Tables
-
-```
-track_vectors      track_id (PK FK→tracks), feature_vector vector(60), file_mtime bigint
-vector_norm_params id (always 1), means float[60], stds float[60], updated_at
-track_map_coords   track_id (PK FK→tracks), x REAL, y REAL, cluster_id int, updated_at  (Music Map; written by mapping.py)
-```
-
-HNSW cosine index on `track_vectors(feature_vector)` — created in migration 0006. Currently unused at query time (API does brute-force numpy); forward-looking for when the library grows.
-
-## Incremental Indexing
-
-`run_indexing()` in `index.py`:
-1. Fetches all tracks with their stored `file_mtime` (LEFT JOIN — null = not yet indexed)
-2. Checks actual mtime on disk; skips files where stored mtime matches
-3. Extracts features for stale/new files, upserts `TrackVector` row
-4. After batch: recomputes `VectorNormParams` from all rows (z-score means/stds)
-
-Vectors are stored **raw** (unnormalized). Normalization is applied at query time in the API.
+`run_indexing()` = `build_embeddings()` (incremental by `file_mtime`) → `build_map(full_refit=False)`.
+With nothing new, a run costs ~15s — all of it the map step (loads every embedding,
+re-clusters, updates every `track_map_coords` row). Candidate for optimization.
 
 ## Music Map Atlas (`mapping.py`)
 
@@ -85,28 +54,13 @@ Vectors are stored **raw** (unnormalized). Normalization is applied at query tim
 - **Full refit:** fit `PCA(50)` → `pca.transform` → `UMAP(n_neighbors=8, min_dist=0.1, n_components=2, metric="euclidean").fit_transform(...)` (n_neighbors tuned down from the default 15 to emphasize local sub-genre structure; seeded, so reversible on refit). Pickle **`{"pca": pca, "umap": reducer}`** to `MAP_MODEL_PATH` (default `/data/umap_model.pkl`, backed by the `indexer_data` docker volume) so the incremental path reduces new points through the same PCA basis.
 - **Incremental:** load `{pca, umap}`; `pca.transform` the whole library (also feeds clustering), `reducer.transform()` only tracks missing from `track_map_coords` — frozen geography, cheap. Existing points keep their coords; only `cluster_id` is refreshed.
 - Default `cluster_id`: compact deterministic k-means++ (`kmeans()`, 16 clusters) on the **PCA-reduced embedding** space. The API no longer mirrors this live (the `/map/clusters` recolor endpoint was removed); the map reads the stored `cluster_id` directly.
-- **Query via the `TrackVectorEmbed` ORM model, not raw `text()` SQL** — pgvector deserializes the vector column to a list only through the ORM; raw SQL returns it as a string (same gotcha as `_recompute_norm_params`). `indexer/app/models.py` declares `TrackVectorEmbed` (`vector(2048)`).
+- **Query via the `TrackVectorEmbed` ORM model, not raw `text()` SQL** — pgvector deserializes the vector column to a list only through the ORM; raw SQL returns it as a string. `indexer/app/models.py` declares `TrackVectorEmbed` (`vector(2048)`).
 - **`umap-learn 0.5.6` requires `scikit-learn < 1.7`** (it calls `check_array(force_all_finite=)`, removed in sklearn 1.7). `scikit-learn==1.5.2` is pinned in `requirements.txt` for this reason.
-
-## Normalization (Query Side, in API)
-
-`GET /tracks/{id}/similar` in `api/app/routers/tracks.py`:
-1. Fetches `VectorNormParams` (means, stds)
-2. Fetches all `TrackVector` rows
-3. Normalizes: `(v - means) / stds` per dimension
-4. L2-normalizes each normalized vector
-5. Dot-product against the query track's normalized vector
-6. Returns top-N by cosine similarity (brute-force numpy, not pgvector ANN)
-
-Returns 404 if the query track has no vector yet.
 
 ## Gotchas
 
-- **`indexer/app/models.py` must match the DB column dimension.** After migration 0010 changed `track_vectors.feature_vector` to `vector(60)`, the indexer model still declared `Vector(38)`. The pgvector Python client validates client-side before inserting, so every insert failed silently. Fix: update `models.py`, rebuild the indexer container. If you expand dimensions again, update both the migration AND `indexer/app/models.py`.
-- `librosa` is a heavy import (scipy/scikit-learn). It is imported inside `index.py` only — never at API startup. Keep it this way.
-- MFCC coefficient 0 tracks overall loudness and would dominate cosine similarity without normalization. Normalization is non-negotiable.
-- WAV files sometimes have unreliable sample rates. Loading at `sr=22050` (fixed resample) avoids issues.
-- `np.atleast_1d(tempo)[0]` needed for tempo extraction — librosa 0.10.x returns either a scalar or a 1-element array depending on the input.
+- `librosa` (decode + resample to 32 kHz) and torch are heavy imports — keep them lazy (inside functions), never at module import, so the HTTP server starts fast.
+- **`indexer/app/models.py` must match the DB column dimension** (`Vector(2048)`). pgvector validates client-side before insert, so a mismatch makes every insert fail. Change both the migration AND `indexer/app/models.py`.
 
 ## Docker
 
