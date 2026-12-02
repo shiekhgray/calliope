@@ -24,11 +24,16 @@ now defaults `space=embed` for `/tracks/{id}/similar` and `/radio/next`.
 - `build_embeddings(db, update_status)` is called at the end of `run_indexing()`
   (defensive try/except — a PANNs failure must not break core DSP indexing). Incremental:
   embeds only tracks whose `track_vectors_embed` row is missing or has a stale `file_mtime`.
-- **CPU-only**, ~2.5s/track on the i7-10700K (decode 32kHz mono + one CNN14 forward pass).
-  No GPU. Full library ~2.7h; incremental on rescan is cheap.
-- torch (CPU wheel) + `panns-inference` + `torchlibrosa` are baked in the Dockerfile
-  (`--no-deps` on panns so it can't pull CUDA torch / matplotlib — matplotlib is stubbed
-  in `embeddings.py` since panns imports pyplot only for unused plotting). The CNN14
+- **GPU (host V100, "Tesla PG500-216")**: ~0.2s/track pipelined (CNN14 forward ~0.1–0.2s,
+  decode overlapped on `EMBED_DECODE_WORKERS`=6 threads). Full library ~17 min. Falls back
+  to CPU automatically if CUDA isn't visible (~4.5s/track, inference-bound). GPU and CPU
+  embeddings are identical (cosine 1.000000 on a 60-track check) — no re-embed needed.
+- GPU plumbing: host needs `nvidia-container-toolkit` (NVIDIA apt repo) + `nvidia-ctk runtime
+  configure --runtime=docker`; compose reserves the GPU via `deploy.resources.reservations.devices`.
+- torch is pinned to **`2.6.0` from the `cu124` index**: host driver 550 maxes at CUDA 12.4,
+  and newer CUDA builds drop Volta (sm_70). `panns-inference` + `torchlibrosa` are installed
+  `--no-deps` so they can't swap torch / pull matplotlib — matplotlib is stubbed
+  in `embeddings.py` since panns imports pyplot only for unused plotting. The CNN14
   checkpoint + label csv are pre-fetched to `/root/panns_data` at image build.
 - Manual full/incremental rebuild: `docker compose exec indexer python -m app.embeddings`.
 - Similarity for this space is plain L2-normalized cosine — **no z-score, no weights**

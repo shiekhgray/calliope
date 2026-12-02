@@ -22,7 +22,7 @@ calliope/
 | Layer | Technology |
 |---|---|
 | API | Python, FastAPI, uvicorn |
-| Indexer | Python stdlib HTTP server, librosa, numpy, pgvector |
+| Indexer | Python stdlib HTTP server, librosa, numpy, pgvector, PyTorch (CUDA) + PANNs CNN14 |
 | Database | PostgreSQL 16 (`pgvector/pgvector:pg16` image — stock `postgres:16` lacks vector extension) |
 | Migrations | Alembic |
 | ORM | SQLAlchemy |
@@ -40,7 +40,8 @@ calliope/
 - **API changes**: require `docker compose build api && docker compose up -d api` (code baked into image)
 - **nginx config**: `/etc/nginx/default.d/calliope.conf`. Apply: `sudo nginx -s reload`
 - **Docker**: use `docker compose` (v2 plugin). `version:` header in compose file is obsolete — harmless.
-- **Docker storage driver**: `/etc/docker/daemon.json` sets `overlay2` — do not remove (devicemapper legacy)
+- **Docker storage**: `/etc/docker/daemon.json` no longer pins a storage driver (`nvidia-ctk` rewrote it 2026-12-02, dropping the old `overlay2` line); Docker 29 now uses the containerd `overlayfs` snapshotter and all images/volumes survived. Do **not** re-add `storage-driver` — switching stores can hide existing images. Never let it fall back to devicemapper.
+- **GPU**: host V100 (32 GB, shows as "Tesla PG500-216"), driver 550 / CUDA ≤ 12.4. `nvidia-container-toolkit` (NVIDIA apt repo) is installed and registered as the `nvidia` Docker runtime. Only the indexer uses it (PANNs embeddings, ~0.2s/track) — see `indexer/CLAUDE.md`.
 - **Node.js on host**: system install is v14; use `nvm use 22`. Docker uses `node:22-slim` (unaffected).
 - **Android builds (Windows)**: `JAVA_HOME` must point to Android Studio's bundled JRE — `/c/Program Files/Android/Android Studio/jbr`. Run: `JAVA_HOME="..." ./gradlew assembleDebug`. SDK at `C:\Users\shiek\AppData\Local\Android\Sdk`. `android/local.properties` must exist with `sdk.dir=C\:\\Users\\shiek\\AppData\\Local\\Android\\Sdk`.
 

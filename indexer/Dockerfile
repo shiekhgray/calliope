@@ -10,9 +10,11 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# PANNs CNN14 embedding stack (default similarity space). CPU-only torch; --no-deps
-# on panns so it can't drag in a CUDA torch or matplotlib (stubbed in embeddings.py).
-RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu \
+# PANNs CNN14 embedding stack (default similarity space). CUDA torch for the host V100
+# (sm_70): pinned to the cu124 build — host driver 550 tops out at CUDA 12.4, and newer
+# CUDA builds drop Volta. Falls back to CPU if no GPU is visible. --no-deps on panns so
+# it can't swap torch out or drag in matplotlib (stubbed in embeddings.py).
+RUN pip install --no-cache-dir torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124 \
     && pip install --no-cache-dir --no-deps panns-inference torchlibrosa
 
 # Pre-fetch the CNN14 checkpoint + label file so inference works offline at runtime.

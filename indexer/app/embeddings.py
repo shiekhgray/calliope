@@ -2,7 +2,8 @@
 
 A pretrained 2048-dim audio embedding captures genre/instrumentation/vocal character
 holistically — it decisively beat the hand-crafted 60-dim vector in owner A/B (see
-prd/vector-tuning.md). CPU-only (~2.5s/track on the i7-10700K).
+prd/vector-tuning.md). Runs on the host V100 via CUDA when visible (decode-bound, with
+parallel decode); falls back to CPU (~4.5s/track on the i7-10700K, inference-bound).
 
 Imports torch/panns lazily and stubs matplotlib (panns_inference imports pyplot only
 for unused plotting), so importing this module is cheap and the HTTP server startup
@@ -18,6 +19,7 @@ from sqlalchemy.orm import Session
 MUSIC_ROOT = os.environ.get("MUSIC_ROOT", "/music")
 SR = 32000
 BATCH = 50
+DECODE_WORKERS = int(os.environ.get("EMBED_DECODE_WORKERS", "6"))
 
 
 def _load_model():
@@ -29,15 +31,22 @@ def _load_model():
     import torch
     from panns_inference import AudioTagging
     torch.set_num_threads(max(1, (os.cpu_count() or 4)))
-    return AudioTagging(checkpoint_path=None, device="cpu")
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"Embeddings: using {device}"
+          + (f" ({torch.cuda.get_device_name(0)})" if device == "cuda" else ""), flush=True)
+    return AudioTagging(checkpoint_path=None, device=device)
+
+
+def _load_audio(fp):
+    import librosa
+    y, _ = librosa.load(fp, sr=SR, mono=True)
+    return y
 
 
 def build_embeddings(db: Session, update_status=None):
     """Embed every track whose track_vectors_embed row is missing or stale (mtime
     mismatch). Incremental + idempotent — safe to call at the end of each index run.
     """
-    import librosa
-
     rows = db.execute(text("""
         SELECT t.id, t.file_path, e.file_mtime AS stored_mtime
         FROM tracks t
@@ -71,9 +80,30 @@ def build_embeddings(db: Session, update_status=None):
             )
             db.commit()
 
-    for i, (tid, fp, mtime) in enumerate(todo, 1):
+    # With CNN14 on GPU, decode (MP3 → 32kHz mono) is the bottleneck, so decode ahead
+    # on a small thread pool (libsndfile/soxr release the GIL). Bounded look-ahead keeps
+    # memory flat (~40MB per 5-min track).
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+    pool = ThreadPoolExecutor(max_workers=DECODE_WORKERS)
+    pending = deque()
+    it = iter(todo)
+
+    def refill():
+        while len(pending) < DECODE_WORKERS * 2:
+            nxt = next(it, None)
+            if nxt is None:
+                return
+            pending.append((nxt, pool.submit(_load_audio, nxt[1])))
+
+    refill()
+    i = 0
+    while pending:
+        (tid, fp, mtime), fut = pending.popleft()
+        refill()
+        i += 1
         try:
-            y, _ = librosa.load(fp, sr=SR, mono=True)
+            y = fut.result()
             _, emb = model.inference(y[None, :])
             batch.append({"tid": tid, "emb": str(emb[0].tolist()), "mt": mtime})
             ok += 1
@@ -85,6 +115,7 @@ def build_embeddings(db: Session, update_status=None):
             if update_status:
                 update_status(indexed=i)
     flush()
+    pool.shutdown()
     print(f"Embeddings: done (ok={ok} fail={fail})", flush=True)
 
 
